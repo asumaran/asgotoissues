@@ -28,6 +28,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -120,6 +121,70 @@ func (s sharedPRs) branch(slug, branch string) (pr *sharedPR, checked bool, at t
 		return nil, true, b.CheckedAt
 	}
 	return &p, true, b.CheckedAt
+}
+
+// ticketBranch is the branch of slug's checkout, other than own, that names
+// ticket and has a PR: an open one first, else the newest. Some PRs are
+// opened for a ticket from a branch the checkout is not on (an agent that
+// names its branch claude/syf2-6811-..., while the checkout sits on
+// SYF2-6811); asmeta stores that match like any other branch. "" and nil
+// when there is none.
+func (s sharedPRs) ticketBranch(slug, own, ticket string) (branch string, pr *sharedPR) {
+	if ticket == "" {
+		return "", nil
+	}
+	type cand struct {
+		branch string
+		pr     sharedPR
+	}
+	var cs []cand
+	for b, e := range s.Branches[strings.ToLower(slug)] {
+		if b == own || e.URL == nil || !ticketBranchMatch(b, ticket) {
+			continue
+		}
+		if p, ok := s.Pulls[*e.URL]; ok {
+			cs = append(cs, cand{b, p})
+		}
+	}
+	if len(cs) == 0 {
+		return "", nil
+	}
+	open := func(p sharedPR) bool { return p.State == "open" || p.State == "draft" }
+	sort.Slice(cs, func(i, j int) bool {
+		if open(cs[i].pr) != open(cs[j].pr) {
+			return open(cs[i].pr)
+		}
+		if !cs[i].pr.UpdatedAt.Equal(cs[j].pr.UpdatedAt) {
+			return cs[i].pr.UpdatedAt.After(cs[j].pr.UpdatedAt)
+		}
+		return cs[i].branch < cs[j].branch
+	})
+	return cs[0].branch, &cs[0].pr
+}
+
+// ticketBranchMatch says whether branch names ticket: case-insensitive, not
+// glued to a letter or digit before it nor to a digit after it, so SYF2-637
+// never matches syf2-6373.
+func ticketBranchMatch(branch, ticket string) bool {
+	if ticket == "" {
+		return false
+	}
+	digit := func(c byte) bool { return c >= '0' && c <= '9' }
+	alnum := func(c byte) bool { return digit(c) || c >= 'a' && c <= 'z' }
+	b, t := strings.ToLower(branch), strings.ToLower(ticket)
+	for i := 0; i <= len(b)-len(t); {
+		j := strings.Index(b[i:], t)
+		if j < 0 {
+			return false
+		}
+		j += i
+		end := j + len(t)
+		if (j == 0 || !alnum(b[j-1])) && (end == len(b) || !digit(b[end])) {
+			return true
+		}
+		i = j + 1
+	}
+	return false
 }
 
 // pull is the PR at url.
